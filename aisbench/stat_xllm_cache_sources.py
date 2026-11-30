@@ -139,7 +139,13 @@ def report(args):
                     f = dict(re.findall(r"(\w+)=(\d+)", line))
                     ranks_seen.add(int(f["worker_rank"]))
                     if f["store_write_enabled"] == "1":
-                        group = "含失败" if int(f["failed"]) else "全成功"
+                        if "failed" in f:
+                            failed = int(f["failed"])
+                        else:
+                            failed = int(f["blocks"]) - int(f["success"])
+                            if failed < 0:
+                                raise ValueError(f"{path}: PUT 的 success 超过 blocks")
+                        group = "含失败" if failed else "全成功"
                         latencies["store_kvc 全部"].append(int(f["elapsed_us"]))
                         latencies["store_kvc " + group].append(int(f["elapsed_us"]))
     if len(starts) != 1 or len(rows) != args.requests or not sum(prompt for prompt, _ in rows.values()):
