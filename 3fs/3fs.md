@@ -493,25 +493,63 @@ stateDiagram-v2
 - **官方披露（V4.1 Flash 生产问答）。** 分页块 KV（主 KV 与 indexer K）由 `kvcache-store` 管理，落在专用 3FS 存储集群，应用层依赖 3FS 冗余。SWA KV 保存在本机主机内存，执行中的块 KV 与 state KV 保存在推理 GPU。问答披露约 100 PiB SSD 容量，agent 与 chatbot 使用约 3 天和 7 天 TTL，回收由该生产部署的 3FS GC 承担。这些数字和策略对应所引生产部署，具体业务层接口、通用 TTL 能力仍需查公开实现。[固定版本生产问答][deepinfer]
 - **官方披露（产品接口）。** 当前 API 指南描述必须完全匹配一个已经持久化的前缀单元。单元可由请求边界、检测到的公共前缀或固定间隔产生。调用方从 `usage.prompt_cache_hit_tokens` 和 `usage.prompt_cache_miss_tokens` 观察命中。各时期公告、当前产品契约与底层 SSD 格式应分别追踪。[DeepSeek API 缓存指南][cache-guide]
 
-### 11.2 缓存路径与存储协同
+### 11.2 一次请求如何把前缀命中变成推理加速
+
+假设上一轮已持久化一段对话的 KV，新请求在相同 token 前缀后追加了问题。对因果注意力而言，这些前缀位置的 KV 可以在兼容条件下复用。Prefill 仍要计算新后缀，并在注意力中读取历史 KV。省下的是重复前缀的前向计算，后缀的注意力成本仍与可见历史有关。
 
 ```mermaid
-flowchart LR
-    A[Entrypoint] -->|元数据 hash-chain 检查| C[kvcache-store CHECK]
-    C -->|已匹配前缀长度| A
-    A -->|按命中长度等信息路由| P[Prefill 引擎]
-    S[(专用 3FS 分页块 KV)] -->|独立进程异步取回| H[主机共享内存]
-    H -->|引擎线程按层 swap-in| G[HBM]
-    G --> P
-    P -->|计算未覆盖部分| N[后续推理]
-    N -.->|生成的新 KV 后台写回| S
+sequenceDiagram
+    participant U as 请求方
+    participant E as Entrypoint
+    participant K as kvcache-store CHECK
+    participant P as Prefill 引擎
+    participant F as 异步取块进程
+    participant S as 3FS SSD
+    participant D as Decode 引擎
+    U->>E: 提交含重复前缀的请求
+    E->>E: 编码为 token 序列
+    E->>K: 检查兼容域与前缀 hash-chain
+    K-->>E: 返回候选命中长度
+    E->>P: 按 Prefill 配额调度请求
+    alt 有可尝试复用的块
+        P->>F: 请求加载前缀块
+        F->>S: 读取前缀 KV 数据
+        S-->>F: KV 数据到主机共享内存
+        F-->>P: 取块完成，供引擎按层装入 HBM
+        P->>P: 复用已就绪的 KV，计算后缀与必要的重放
+    else 未命中
+        P->>P: 正常 Prefill，生成本请求的 KV
+    end
+    P->>D: 交接生成所需的 KV 与运行状态
+    D-->>E: 后续 token 流
+    E-->>U: 返回生成结果
+    D-->>S: 经缓存服务后台写回可复用的新 KV
 ```
 
-**官方披露。** Entrypoint 查询的是 hash-chain 前缀元数据，命中长度影响路由。数据读取由独立进程异步把 3FS 块载入主机共享内存，引擎内线程再通过 GDR 路径做分层 swap-in，目标是与逐层计算重叠。Decode 生成的 KV 也可异步写回；写失败不回报给引擎，读取时严格校验。兼容域包括部署配置、权重和用户组，tokenizer 与块格式变化也影响可重用性。[固定版本生产问答][deepinfer]
+图按逻辑依赖绘制。实际取块、请求排队和逐层计算可以重叠，SWA 查询与恢复也有独立路径。[推理架构与 P/D 分离][deepinfer-overview] · [缓存与数据路径][deepinfer]
 
-V4.1 Flash 问答中的块 KV 命中长度按 128 token 的块粒度计算。命中仍受输入尾部窗口与回退约束，SWA 状态缺失时会保留最后一块用于重放。这是模型服务侧的命中策略。3FS 文件的 chunk 大小以字节配置，业务需要用自己的格式把 token 块映射到文件区间。[固定版本生产问答][deepinfer] · [文件布局源码][schema]
+1. **匹配与调度。** Entrypoint 用 token 前缀在本地 `kvcache-store` 的 CHECK 角色做 hash-chain 元数据匹配，在路由前得出命中长度。模型权重、部署配置、用户组与 token/块布局等兼容条件限定可复用范围。共享 3FS 让不同 Prefill 实例都能读取同一个已持久化的块前缀，因此公开部署可按上下文长度分桶和剩余计算配额分配请求。计算配额还考虑本步待算 token 与已有前缀长度，已有 KV 的长上下文依然会消耗注意力预算。[Prefill 调度][deepinfer-balancing] · [缓存与兼容性][deepinfer]
+2. **从命中到可用。** 查询得到的是匹配结果。独立进程随后从 3FS 异步取分页主 KV 和 indexer K，送到主机共享内存。引擎线程用 GDR 将所需层的数据装入 HBM，尽量和逐层前向重叠。SWA KV 在另一条主机内存路径上，有自己的命中与重放策略。块数据校验和按层就绪共同决定引擎实际能复用多少。公开问答披露了读回校验，但没有给出 3FS 文件打包格式或 V4.1 直接调用的 USRBIO 函数。第 3 章的文件区间加载器可用于理解 I/O 接法。[缓存与数据路径][deepinfer] · [USRBIO API][api-doc]
+3. **继续生成与写回。** Prefill 使用已就绪的前缀 KV，完成后缀与必要的重放，再走 P→D 交接让 Decode 继续逐 token 生成。这个交接传的是当前请求的运行状态，存储取块传的是过去请求留下的持久数据。Decode 生成过程中的可复用 KV 可按公开的 write-back 策略进入 3FS，供下一轮命中。该部署把缓存写回失败留在后台处理，在读取时严格校验。[推理架构与 P/D 分离][deepinfer-overview] · [缓存与数据路径][deepinfer]
 
-**推演。** 3FS 可用共享命名空间、分散读负载和批量异步 I/O 支撑大容量随机块读取；第 3 章示例展示了一种文件区间加载器。生产问答没有给出 3FS 文件如何打包块、调用方是否直接使用 `hf3fs_*`、每条链与 KV 索引如何映射。评估存储方案时记录“前缀匹配命中”“数据校验有效”“数据按推理期限就绪”三类结果，并比较端到端 TTFT、重算 token、写回积压和 SSD 字节写放大。读取排队加传输超过重算成本时，回退阈值要按计算负载与命中块大小实测。
+**示例（按 V4.1 规则简化，非实测）。** 新请求有 8,192 个输入 token，CHECK 找到 6,144 token 的候选块前缀，也就是 48 个 128-token 块。在落盘块有效且对应 SWA 状态可用时，正常需要新算的输入后缀为 2,048 token。如果 SWA 缺失并触发回退一块，按问答给出的命中口径，有效命中降到 6,016 token，待处理范围增到 2,176 token，其中包含 128 token 的重放窗口。若完全未命中，则走整段 Prefill。128 token 是该模型服务的逻辑块粒度，3FS chunk 则按字节配置。[V4.1 命中与重算策略][deepinfer] · [文件布局源码][schema]
+
+### 11.3 3FS 如何影响首 token 延迟
+
+- **让冷前缀有机会被命中。** SSD 的容量和保留时间使冷前缀跨多轮请求保留，且计算节点伸缩后仍能访问。共享存储也让调度器可以把命中的请求交给有空余配额的 Prefill 实例。V4.1 Flash 问答还披露该生产部署用 10+2 纠删码，并在读时并发请求、凑够响应即可解码，以应对慢节点和网络抖动。第 9 章讲的是开源 3FS 基线的 CRAQ 路径。[生产集群与存储][deepinfer-cluster] · [固定版本生产问答][deepinfer]
+- **让取回赶在使用之前。** 批量并行读和 RDMA 降低把数据搬到主机的时间，异步取块可和请求准备重叠，分层 H2D 可和前向重叠。真正增加 TTFT 的通常是层需要该 KV 时仍在等待的部分，以及路由前无法隐藏的 CHECK 时间。高命中率会使计算减轻，也可能把瓶颈移到存储 NIC、PCIe 或读队列。[固定版本生产问答][deepinfer] · [DualPath 论文][dualpath]
+- **存储读还可以和 P/D 调度一起优化。** DualPath 论文的实验以 3FS 为分布式后端。除了 `3FS → Prefill` 的直读路径，还允许 `3FS → Decode 节点 → Prefill`，由 Decode 节点用空闲的存储 NIC 取块，再通过计算网络 RDMA 转交给 Prefill。这里传输方向为 D→P，目的是给 Prefill 供历史块。完成 Prefill 后的 P→D 交接仍服务于当前请求的生成。这是论文验证的协同设计，具体生产路由策略以各部署资料为准。[DualPath 论文第 4、5、7 节][dualpath]
+
+**推演与验证。** 在相同输入、请求负载和输出设置下，对照全量 Prefill、显存命中与 3FS 命中。以客户端收到首 token 的 TTFT 和后续 token 间隔（TBT）衡量用户体验，并画出 CHECK、排队、SSD→主机、逐层 H2D、GPU 等待、Prefill 和 P/D 交接的时间线。TTFT 只计入首 token 发出前位于关键路径上的开销，P/D 交接落在首 token 前还是后要按服务实现和 trace 判断。可以用下面的近似式检查收益来源，各项取同一对照下的请求级耗时。
+
+```text
+首 token 收益 ≈ 省掉的前缀 Prefill 时间
+              − 额外的匹配与调度开销
+              − 未被重叠隐藏的取块和 H2D 等待
+              − 额外的重放与交接开销
+```
+
+记录**候选命中 token、校验后可用 token、按时就绪并实际复用的 token**，按上下文和命中长度分桶比较 TTFT p50/p99、GPU 等待、P/D 交接以及存储 NIC 与 SSD 队列。写回则观察积压、失败率和 SSD 写放大。若预估剩余读等候超过重算成本，可以把回退重算作为实验策略，按请求规模、GPU 负载和带宽验证阈值。
 
 ## 12. 对 yuanrong-datasystem 的技术借鉴
 
@@ -547,7 +585,7 @@ V4.1 Flash 问答中的块 KV 命中长度按 128 token 的块粒度计算。命
 | 元数据与路由 | [Inode][inode] · [DirEntry][dir-entry] · [Open][open] · [Rename][rename] · [FileSession][file-session] · [PruneSession][prune-session] · [事务重试][transaction] · [Layout/File][schema] · [ChainTable][chain-table] · [RoutingInfo][routing] · [Mgmtd 路由][mgmt-route] · [SetChainTableOperation][set-chain] |
 | RDMA、复制与恢复 | [IBConnect][ibconnect] · [IBSocket][ibsocket] · [RDMABuf][rdmabuf] · [RDMAControl][rdma-control] · [StorageOperator][storage-op] · [ReliableUpdate][reliable-update] · [ReliableForwarding][reliable-forward] · [TargetMap][target-map] |
 | SSD 和本地索引 | [C++ ChunkEngine][engine-cpp] · [Rust Engine][engine] · [MetaStore][engine-meta] · [物理大小][engine-sizes] · [分配器][engine-alloc] · [数据文件][engine-file] · [AioReadWorker][aio] |
-| 论文与生产资料 | [Fire-Flyer AI-HPC v1][paper] · [CRAQ 原论文][craq] · [DeepSeek V4.1 Flash 生产问答][deepinfer] · [API 前缀缓存指南][cache-guide] · [2024 磁盘缓存公告][cache-news] |
+| 论文与生产资料 | [Fire-Flyer AI-HPC v1][paper] · [CRAQ 原论文][craq] · [DeepSeek V4.1 Flash 生产问答][deepinfer] · [DualPath 论文][dualpath] · [API 前缀缓存指南][cache-guide] · [2024 磁盘缓存公告][cache-news] |
 | DataSystem 对照入口 | [官方项目][ds] · [本机 KVClient 快照][ds-kv] · [本机 HeteroClient 快照][ds-hetero] |
 
 [3fs-version]: https://github.com/deepseek-ai/3FS/commit/e23f2af4a0c39a4270888737a35a7327a5e59a5d
@@ -601,6 +639,10 @@ V4.1 Flash 问答中的块 KV 命中长度按 128 token 的块粒度计算。命
 [paper]: https://arxiv.org/html/2408.14158v1#S6.SS2
 [craq]: https://www.usenix.org/conference/usenix-09/object-storage-craq-high-throughput-chain-replication-read-mostly-workloads
 [deepinfer]: https://github.com/deepseek-ai/DeepInfer/blob/a679bb86ce36e883a98a97733492b686e5b9a08e/doc/inference_deployment_qa.md#kv-cache-storage
+[deepinfer-overview]: https://github.com/deepseek-ai/DeepInfer/blob/a679bb86ce36e883a98a97733492b686e5b9a08e/doc/inference_deployment_qa.md#inference-system-overview
+[deepinfer-balancing]: https://github.com/deepseek-ai/DeepInfer/blob/a679bb86ce36e883a98a97733492b686e5b9a08e/doc/inference_deployment_qa.md#data-parallel-load-balancing
+[deepinfer-cluster]: https://github.com/deepseek-ai/DeepInfer/blob/a679bb86ce36e883a98a97733492b686e5b9a08e/doc/inference_deployment_qa.md#cluster--storage
+[dualpath]: https://arxiv.org/html/2602.21548
 [cache-guide]: https://api-docs.deepseek.com/guides/kv_cache/
 [cache-news]: https://api-docs.deepseek.com/news/news0802/
 [ds]: https://gitcode.com/openeuler/yuanrong-datasystem
