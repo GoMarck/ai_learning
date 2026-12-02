@@ -495,6 +495,10 @@ stateDiagram-v2
 
 ### 11.2 一次请求如何把前缀命中变成推理加速
 
+![DeepSeek V4.1 Flash 推理系统总览，展示请求入口、Prefill、Decode 与 KV Cache 存储](https://raw.githubusercontent.com/deepseek-ai/DeepInfer/a679bb86ce36e883a98a97733492b686e5b9a08e/doc/images/architecture_overview.png)
+
+*图 11-1　DeepSeek V4.1 Flash 推理系统总览。沿 Entrypoint、Prefill 和 Decode 看请求流，再沿 KV Cache Storage 看跨请求复用的数据流。* [DeepInfer 生产问答][deepinfer-overview]
+
 假设上一轮已持久化一段对话的 KV，新请求在相同 token 前缀后追加了问题。对因果注意力而言，这些前缀位置的 KV 可以在兼容条件下复用。Prefill 仍要计算新后缀，并在注意力中读取历史 KV。省下的是重复前缀的前向计算，后缀的注意力成本仍与可见历史有关。
 
 ```mermaid
@@ -539,6 +543,10 @@ sequenceDiagram
 - **让冷前缀有机会被命中。** SSD 的容量和保留时间使冷前缀跨多轮请求保留，且计算节点伸缩后仍能访问。共享存储也让调度器可以把命中的请求交给有空余配额的 Prefill 实例。V4.1 Flash 问答还披露该生产部署用 10+2 纠删码，并在读时并发请求、凑够响应即可解码，以应对慢节点和网络抖动。第 9 章讲的是开源 3FS 基线的 CRAQ 路径。[生产集群与存储][deepinfer-cluster] · [固定版本生产问答][deepinfer]
 - **让取回赶在使用之前。** 批量并行读和 RDMA 降低把数据搬到主机的时间，异步取块可和请求准备重叠，分层 H2D 可和前向重叠。真正增加 TTFT 的通常是层需要该 KV 时仍在等待的部分，以及路由前无法隐藏的 CHECK 时间。高命中率会使计算减轻，也可能把瓶颈移到存储 NIC、PCIe 或读队列。[固定版本生产问答][deepinfer] · [DualPath 论文][dualpath]
 - **存储读还可以和 P/D 调度一起优化。** DualPath 论文的实验以 3FS 为分布式后端。除了 `3FS → Prefill` 的直读路径，还允许 `3FS → Decode 节点 → Prefill`，由 Decode 节点用空闲的存储 NIC 取块，再通过计算网络 RDMA 转交给 Prefill。这里传输方向为 D→P，目的是给 Prefill 供历史块。完成 Prefill 后的 P→D 交接仍服务于当前请求的生成。这是论文验证的协同设计，具体生产路由策略以各部署资料为准。[DualPath 论文第 4、5、7 节][dualpath]
+
+![DualPath 论文对比两种取块方式，左侧由 Prefill 直接读存储，右侧新增经 Decode 转交的路径](https://arxiv.org/html/2602.21548v2/teaser.png)
+
+*图 11-2　左侧的历史 KV 由 Prefill 直读，右侧还可用 Decode 的存储网卡先取历史块，再转交 Prefill。图中的两条取块路径属于 DualPath 论文设计。* [DualPath 论文图 1](https://arxiv.org/html/2602.21548v2)
 
 **推演与验证。** 在相同输入、请求负载和输出设置下，对照全量 Prefill、显存命中与 3FS 命中。以客户端收到首 token 的 TTFT 和后续 token 间隔（TBT）衡量用户体验，并画出 CHECK、排队、SSD→主机、逐层 H2D、GPU 等待、Prefill 和 P/D 交接的时间线。TTFT 只计入首 token 发出前位于关键路径上的开销，P/D 交接落在首 token 前还是后要按服务实现和 trace 判断。可以用下面的近似式检查收益来源，各项取同一对照下的请求级耗时。
 
